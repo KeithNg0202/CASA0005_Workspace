@@ -1,0 +1,226 @@
+---
+title: "Tutorial_5"
+output: html_document
+date: "2026-11-15"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+STEP 1 LOAD PACKAGES
+```{r}
+library(tidyverse)
+library(sf)
+library(janitor)
+library(countrycode)
+library(here)
+library(terra)
+```
+
+STEP 2 LOAD DATA AND CLEAN
+```{r}
+gpkg <- here("greater-london-261114-free.gpkg", "greater-london.gpkg")
+st_layers(gpkg) #see what is inside
+hotels <- st_read(gpkg, layer = "gis_osm_pois_free") %>%   # use your layer name
+  st_transform(27700) %>%
+  dplyr::filter(fclass == "hotel")
+airbnb <- here("listings.csv") %>%
+  read_csv() %>%
+  dplyr::filter(!is.na(longitude), !is.na(latitude)) %>%
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326) %>%
+  st_transform(27700) %>%
+  # entire places that are available all year (as in the practical)
+  dplyr::filter(room_type == "Entire home/apt" & availability_365 == 365)
+st_crs(airbnb) == st_crs(hotels)
+cities <- here("World_Cities", "World_Cities.shp") %>%
+  st_read() %>%
+  st_transform(27700) %>%
+  dplyr::filter(CNTRY_NAME == 'United Kingdom' &
+                  (CITY_NAME == 'Birmingham' |
+                   CITY_NAME == 'London' |
+                   CITY_NAME == 'Edinburgh'))
+london_boroughs <- here("statistical-gis-boundaries-london",
+                        "statistical-gis-boundaries-london",
+                        "ESRI",
+                        "London_Borough_Excluding_MHW.shp") %>%
+  st_read() %>%
+  st_transform(27700)
+uk <- here("World_Countries_(Generalized)_2173680399808997149.geojson") %>%
+  st_read() %>%
+  dplyr::filter(COUNTRY == "United Kingdom") %>%
+  st_transform(27700)
+
+plot(st_geometry(uk))
+
+# union all boroughs into a single polygon
+#london_outline <- london_boroughs %>%
+#  st_union() %>%
+#  st_sf()          # st_union returns a bare geometry; this makes it an sf table again
+#plot(st_geometry(london_outline))
+```
+
+STEP 3 COUNT DATA
+```{r}
+Accomodation_contained <- london_boroughs%>%
+  mutate(hotels_n = lengths(st_contains(., hotels)))%>%
+  mutate(airbnbs_n = lengths(st_contains(., airbnb)))
+
+#Alternative spatial join
+Hotels_alt <-  st_join(london_boroughs, hotels)
+Hotels_sum <- Hotels_alt %>%
+  # we need to list the columns we want to keep in the summarise
+  group_by(., GSS_CODE, NAME)%>%
+  # for each group count the number of rows and store in a column called accomodation count.
+  summarise(`Accomodation count` = n())
+```
+
+STEP 4 MAPPING
+```{r}
+library(tmap)
+library(classInt)
+tmap_mode("plot")          # "view" for interactive
+
+# basic polygon map with dashed borders
+tm1 <- tm_shape(Accomodation_contained) +
+  tm_polygons("hotels_n", col = "black", lwd = 0.5, lty = "dashed")
+tm1
+
+# borders only
+tm_shape(Accomodation_contained) +
+  tm_borders(col = "darkblue")
+
+# classed fill with Jenks breaks and a violin chart
+tm1 <- tm_shape(Accomodation_contained) +
+  tm_polygons(fill = "hotels_n",
+              col = "black", lwd = 0.5, lty = "dashed",
+              fill.chart = tm_chart_violin(),
+              fill.scale = tm_scale_intervals(values = "brewer.bu_pu",
+                                              n = 5, style = "jenks"))
+tm1
+
+# browse palettes (run interactively)
+# cols4all::c4a_gui()
+
+# ---- 4. COMMON BREAKS FOR BOTH VARIABLES ----
+stats <- Accomodation_contained %>%
+  st_drop_geometry() %>%
+  dplyr::select(hotels_n, airbnbs_n) %>%
+  summarise(across(everything(),
+                   list(min = min, max = max, mean = mean, median = median, sd = sd)))
+
+# Airbnb has the larger range, so base the breaks on it
+breaks <- Accomodation_contained %>%
+  st_drop_geometry() %>%
+  pull(airbnbs_n) %>%
+  classIntervals(n = 5, style = "jenks")
+
+breaks$brks
+
+# ---- 5. FACET MAP: hotels vs Airbnb, one shared legend ----
+tm1 <- tm_shape(Accomodation_contained) +
+  tm_polygons(
+    fill = c("hotels_n", "airbnbs_n"),
+    fill.scale = tm_scale_intervals(values = "brewer.blues", breaks = breaks$brks),
+    fill.legend = tm_legend(title = "Accomodation count",
+                            title.size = 0.85,
+                            size = 0.8,
+                            position = tm_pos_out("right", "center", pos.v = "center")),
+    fill.free = FALSE) +
+  tm_facets(nrow = 2)
+
+tm1
+## ---- Mapping elements (compass, scalebar, credits) ----
+# change headings or remove
+
+tm2 <- tm1+
+  tm_layout(panel.labels=c("Hotels", "Airbnb"),
+            panel.show = TRUE
+            #panel.label.bg.color = "transparent",
+            )+
+  
+  tm_compass(type= "arrow",
+            size=1.8, 
+            position = tm_pos_out("right", 
+                                  "center",
+                                  pos.h= -0.05,
+                                  pos.v =0.72))+
+  tm_scalebar(text.size = 0.7,
+              width=10,
+              breaks=c(0,10,20),
+              position = tm_pos_out("right",
+                                    "center", 
+                                    pos.h=0.075,
+                                    pos.v = 0.68))+
+  # we could use tm_credits to place sub-titles like (A) or (B)
+  # on the map.
+  tm_credits("(c) OpenStreetMap contrbutors and Air b n b",
+             size=0.6,
+             position = tm_pos_out("center",
+                                   "bottom",
+                                   pos.v = 1.5,
+                                   pos.h=-0.02))
+
+tm2
+
+tmap_save(tm2, "prac5_data/1_facet.png", width = 8, height = 6, units="in", dpi = 300)
+
+
+## ---- Study area: bounding box crop ----
+qtm(uk)
+
+newbb <- c(xmin=-296000, ymin=5408, xmax=655696, ymax=1000000)
+  
+UK_outlinecrop <- uk$geometry %>%
+  st_crop(., newbb)
+
+
+## ---- Study area map ----
+tm3 <- tm_shape(UK_outlinecrop)+ 
+  tm_polygons(col="darkslategray1")+
+    tm_layout(frame=FALSE)+
+  tm_shape(cities) +
+    #adds the city points
+    tm_symbols(shape=20,
+               fill = "orange",
+               #outline colour
+               col="black",
+               size=0.8)+
+        #add the city labels, x and y move the label around the point
+    tm_text("CITY_NAME", xmod=-1, ymod=-0.5)
+
+
+tm3
+
+
+## ---- Grey bounding box on the study area map ----
+
+# st_bbox gives the bounding x and y coordinates 
+Londonbb <- st_bbox(Accomodation_contained,
+                    crs = st_crs(Accomodation_contained))%>%
+# st_as_sfc coverts the coordinates to an sf object
+  st_as_sfc()
+
+tm4 <- tm3 +
+  tm_shape(Londonbb)+ 
+  tm_borders(col = "grey40", lwd = 3)+
+    tm_layout(frame=FALSE,
+            bg.color = "transparent")
+
+
+## ---- Inset map ----
+
+inset <- tmap_grob(tm4, asp=1.1)
+
+final_map<- tm2+
+  tm_inset(inset,
+	         position = tm_pos_out("right", "center"))
+tmap_save(final_map, "prac5_data/2_facet.png", width = 8, height = 6, units="in", dpi = 300)
+```
+
