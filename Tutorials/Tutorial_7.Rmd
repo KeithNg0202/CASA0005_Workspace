@@ -1,0 +1,143 @@
+---
+title: "Tutorial 7"
+output: html_document
+date: "2026-12-14"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+STEP 1 LOAD PACKAGES
+```{r}
+suppressWarnings(suppressPackageStartupMessages({
+  library(here)
+  library(tidyverse)
+  library(terra)
+  library(janitor)
+  library(sf)
+  library(tmap)
+  library(stringr)
+  library(spatstat)
+  library(units)
+  library(sp)
+  library(spdep)
+}))
+```
+
+STEP 2 LOAD DATA AND CLEAN
+```{r}
+Boroughs <- st_read(here("statistical-gis-boundaries-london","statistical-gis-boundaries-london","ESRI","London_Borough_Excluding_MHW.shp")) %>%
+  dplyr::filter(str_detect(GSS_CODE, "^E09")) %>%
+  st_transform(., 27700)
+#LondonBoroughs <- st_read("https://opendata.arcgis.com/datasets/8edafbe3276d4b56aec60991cbddda50_4.geojson")
+# qtm(BoroughMap)
+# summary(BoroughMap)
+Plaques <- read_csv(here("open-plaques-london-2026-11-15.csv")) %>%
+  dplyr::filter(!is.na(longitude), !is.na(latitude),colour == "blue") %>%
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326) %>%
+  st_transform(., 27700)
+Plaques_Lon <- Plaques[Boroughs,]
+tm_shape(Boroughs) +
+  tm_polygons(fill_alpha = 0.5) +
+tm_shape(Plaques_Lon) +
+  tm_dots(fill = "blue", size=0.1)
+```
+
+STEP 3 JOIN DATA
+```{r}
+BP_dens <- Boroughs %>%
+  mutate(n = lengths(st_contains(., Plaques_Lon))) %>%
+  clean_names() %>%
+  mutate(area = st_area(.)) %>%
+  mutate(dens = as.numeric(n/area)) %>%
+  dplyr::select(dens,name,gss_code)
+dens_map <- tm_shape(BP_dens) +
+  tm_polygons(fill = "dens",
+              fill.scale  = tm_scale_intervals(style = "jenks", n = 5, values = "brewer.blues", 
+                                               label.format = tm_label_format(digits = 2)),
+              fill.legend = tm_legend(title = "Density of Blue Plaques (km2)",
+                                      position = tm_pos_out("right", "center")),
+                                      col = "grey40", lwd = 0.5) +
+  tm_title("FIGURE 1. Distribution of Blue Plaques across London Boroughs",
+           size = 1.1, fontface = "bold", fontfamily = "sans",
+           position = tm_pos_out("center", "top")) +
+  tm_compass(type = "arrow", size = 2, position = tm_pos_in("left", "top")) +
+  tm_scalebar(breaks = c(0, 5, 10), text.size = 0.7, position = tm_pos_in("right", "bottom")) +
+  tm_credits("CASA0005",
+             size = 0.6, position = tm_pos_out("center", "bottom")) +
+  tm_layout(frame = FALSE)
+dens_map
+```
+
+STEP 4 UNDERSTANDING SPATIAL AUTOCORR
+```{r}
+centers <- BP_dens %>%
+  st_centroid() %>%
+  st_geometry()
+nbs <- BP_dens %>%
+  poly2nb(., queen = T)
+plot(nbs, st_geometry(centers), col="red")
+plot(BP_dens$geometry, add=T)
+# BP.lw <- nbs %>%
+#   nb2mat(., style="W")
+Bp.lw <- nbs %>%
+  nb2listw(., style = "C")
+
+Moran_I_Global_Dens <- BP_dens %>%
+  pull(dens) %>%
+  as.vector() %>%
+  moran.test(., Bp.lw)
+Moran_I_Global_Dens
+
+Getis_G_Global_Dens <- BP_dens %>%
+  pull(dens) %>%
+  as.vector() %>%
+  globalG.test(., Bp.lw)
+Getis_G_Global_Dens
+
+Local_I_dens <- BP_dens %>%
+  pull(dens) %>%
+  as.vector()%>%
+  localmoran(., Bp.lw)%>%
+  as_tibble()
+
+BP_dens <- BP_dens %>%
+  mutate(LISA = as.numeric(Local_I_dens$Ii))%>%
+  mutate(p = as.numeric(Local_I_dens$`Pr(z != E(Ii))`))%>%
+  mutate(sig = case_when(
+    p < 0.001 ~ "***",
+    p < 0.01  ~ "**",
+    p < 0.05  ~ "*",
+    TRUE      ~ "ns"
+  ))
+
+#PLOT CLUSTERS
+mean_d <- mean(BP_dens$dens, na.rm = TRUE)
+
+BP_dens <- BP_dens %>%
+  mutate(lag_d = lag.listw(Bp.lw, dens, zero.policy = TRUE)) %>%
+  mutate(cluster = case_when(
+    p < 0.05 & dens > mean_d & lag_d > mean_d ~ "High-High",
+    p < 0.05 & dens < mean_d & lag_d < mean_d ~ "Low-Low",
+    p < 0.05 & dens > mean_d & lag_d < mean_d ~ "High-Low",   # high among low
+    p < 0.05 & dens < mean_d & lag_d > mean_d ~ "Low-High",   # low among high
+    TRUE                                         ~ "Not significant"
+  )) %>%
+  mutate(cluster = factor(cluster,
+                          levels = c("High-High", "High-Low", "Not significant",
+                                     "Low-High", "Low-Low")))
+hotspot_map <- tm_shape(BP_dens) +
+  tm_polygons(fill = "cluster",
+              fill.scale = tm_scale_categorical(
+                values = c("#b2182b", "#ef8a62", "grey85", "#67a9cf", "#2166ac")),
+              fill.legend = tm_legend(title = "Local Moran's I cluster type"))
+hotspot_map
+```
+
