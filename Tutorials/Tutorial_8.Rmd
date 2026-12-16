@@ -1,0 +1,159 @@
+---
+title: "Tutorial_8"
+output: html_document
+date: "2026-12-15"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+STEP 1 LOAD PACKAGES
+```{r}
+suppressWarnings(suppressPackageStartupMessages({
+  library(here)
+  library(tidyverse)
+  library(terra)
+  library(janitor)
+  library(sf)
+  library(tmap)
+  library(stringr)
+  library(spatstat)
+  library(units)
+  library(sp)
+  library(spdep)
+  library(ggplot2)
+  library(car)
+  library(performance)
+}))
+```
+
+STEP 2 LOAD DATA AND CLEAN
+```{r}
+wards <- st_read(here("statistical-gis-boundaries-london","statistical-gis-boundaries-london","ESRI","London_Ward.shp")) %>%
+  dplyr::filter(str_detect(GSS_CODE, "^E05")) %>%
+  st_transform(., 27700)
+qtm(wards)
+lon_data <- read_csv("https://data.london.gov.uk/download/ward-profiles-and-atlas/772d2d64-e8c6-46cb-86f9-e52b4c7851bc/ward-profiles-excel-version.csv", 
+                               na = c("", "NA", "n/a"), 
+                               locale = locale(encoding = 'Latin1'), 
+                               col_names = TRUE) %>%
+  clean_names()
+df <- wards %>%
+  left_join(., lon_data, by = c("GSS_CODE" = "new_code"))
+tmap_mode("plot")
+qtm(df, fill = "population_2015",
+    fill.scale = tm_scale_intervals(style = "jenks", n = 5, values = "brewer.blues"))
+london_schools <- read_csv("https://data.london.gov.uk/download/146392df-b051-42ad-b8ec-454e440f0f8b/57046151-39a0-45d9-8dc0-27ea7fd02de8/all_schools_xy_2016.csv") %>%
+  st_as_sf(., coords = c("x","y"), crs = 4326) %>%
+  clean_names() %>%
+  dplyr::filter(phase == "Secondary") %>%
+  st_transform(., 27700)
+```
+
+STEP 3 ORDINARY LEAST SQUARES REGRESSION AND LM TESTS
+```{r}
+library(spatialreg)
+library(waywiser)
+
+# keep wards with complete data, so the model and the weights use the same rows
+df_model <- df %>%
+  drop_na(rate_of_all_ambulance_incidents_per_1_000_population_2014,
+          population_density_persons_per_sq_km_2013,
+          median_house_price_2014, median_age_2013)
+
+# plot histogram first
+vars_hist <- c("rate_of_all_ambulance_incidents_per_1_000_population_2014",
+               "population_density_persons_per_sq_km_2013",
+               "median_house_price_2014",
+               "median_age_2013")
+
+df_long <- df_model %>%
+  st_drop_geometry() %>%
+  dplyr::select(all_of(vars_hist)) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "value")
+
+ggplot(df_long, aes(x = value)) +
+  geom_histogram(bins = 30, fill = "steelblue", colour = "white") +
+  facet_wrap(~ variable, scales = "free") +
+  labs(title = "Distribution of raw variables", x = NULL, y = "Number of wards") +
+  theme_minimal()
+
+# queen contiguity weights, row-standardised
+amb.lw <- ww_build_weights(df_model, style = "W")
+
+# KNN weights, row-standardised
+centres <- st_centroid(df_model)
+knn.nb <- ww_make_point_neighbors(centres, k = 4)
+knn.lw <- ww_build_weights(knn.nb, style = "W")
+
+eqn <- log(rate_of_all_ambulance_incidents_per_1_000_population_2014) ~
+  population_density_persons_per_sq_km_2013 + log(median_house_price_2014) + median_age_2013
+
+# OLS and its residual autocorrelation
+model1 <- lm(eqn, data = df_model)
+summary(model1)
+car::vif(model1)
+library(performance)
+performance::check_model(model1)
+lm.morantest(model1, amb.lw)
+
+# Rao's score (Lagrange multiplier) diagnostics on the OLS model
+tests <- c("LMerr", "LMlag", "RLMerr", "RLMlag")
+rs_queen <- lm.RStests(model1, amb.lw, test = tests)
+rs_knn   <- lm.RStests(model1, knn.lw, test = tests)
+
+# one tidy table: statistic and p-value for each test
+rs_table <- function(rs, label) {
+  tibble(weights   = label,
+         test      = names(rs),
+         statistic = sapply(rs, function(x) as.numeric(x$statistic)),
+         p_value   = sapply(rs, function(x) as.numeric(x$p.value)))
+}
+rs_results <- bind_rows(rs_table(rs_queen, "Queen"), rs_table(rs_knn, "KNN")) %>%
+  mutate(statistic = round(statistic, 2),
+         p_value   = format.pval(p_value, digits = 2, eps = 1e-16))
+print(rs_results, n = 20)
+```
+
+STEP 4 SPATIAL LAG MODELS
+```{r}
+# spatial lag model and its residual autocorrelation
+model2 <- lagsarlm(eqn, data = df_model, listw = amb.lw, method = "eigen")
+moran.test(residuals(model2), amb.lw)
+
+# spatial lag model (KNN) and its residual corr
+model3 <- lagsarlm(eqn, data = df_model, listw = knn.lw, method = "eigen")
+moran.test(residuals(model3), knn.lw)
+
+# impacts of the lag model
+imp2 <- impacts(model2, listw = amb.lw, R = 500)
+imp3 <- impacts(model3, listw = knn.lw, R = 500)
+
+# comparison table
+vars <- names(coef(model1))[-1]
+comparison <- tibble(
+  variable       = vars,
+  OLS            = coef(model1)[vars],
+  Queen_raw      = coef(model2)[vars],
+  Queen_direct   = as.numeric(imp2$res$direct),
+  Queen_indirect = as.numeric(imp2$res$indirect),
+  Queen_total    = as.numeric(imp2$res$total),
+  KNN_raw        = coef(model3)[vars],
+  KNN_direct     = as.numeric(imp3$res$direct),
+  KNN_indirect   = as.numeric(imp3$res$indirect),
+  KNN_total      = as.numeric(imp3$res$total)
+)
+comparison
+
+# model fit
+AIC(model1, model2, model3)
+c(rho_queen = model2$rho, rho_knn = model3$rho)
+```
+
