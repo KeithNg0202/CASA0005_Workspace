@@ -57,7 +57,7 @@ london_schools <- read_csv("https://data.london.gov.uk/download/146392df-b051-42
   st_transform(., 27700)
 ```
 
-STEP 3 ORDINARY LEAST SQUARES REGRESSION AND LM TESTS
+STEP 3 DATA PREPROCESSING
 ```{r}
 library(spatialreg)
 library(waywiser)
@@ -85,6 +85,32 @@ ggplot(df_long, aes(x = value)) +
   labs(title = "Distribution of raw variables", x = NULL, y = "Number of wards") +
   theme_minimal()
 
+# Tukey's ladder of powers (as in Practical 8): for each variable, the boxplot closest to symmetric
+# suggests the transformation (power 0 is shown as "log"). Rate and house price are right-skewed.
+par(mfrow = c(2, 2))
+for (v in vars_hist) {
+  car::symbox(df_model[[v]], powers = seq(-3, 3, by = .5), ylab = v, main = "")
+}
+par(mfrow = c(1, 1))
+
+# re-check the histograms after logging the rate and house price (the variables logged in eqn below)
+df_log_long <- df_model %>%
+  st_drop_geometry() %>%
+  transmute(`log(ambulance incident rate)` = log(rate_of_all_ambulance_incidents_per_1_000_population_2014),
+            `population density (raw)`     = population_density_persons_per_sq_km_2013,
+            `log(median house price)`      = log(median_house_price_2014),
+            `median age (raw)`             = median_age_2013) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "value")
+
+ggplot(df_log_long, aes(x = value)) +
+  geom_histogram(bins = 30, fill = "steelblue", colour = "white") +
+  facet_wrap(~ variable, scales = "free") +
+  labs(title = "Distribution after transformation", x = NULL, y = "Number of wards") +
+  theme_minimal()
+```
+
+STEP 4 ORDINARY LEAST SQUARES REGRESSION AND LM TESTS
+```{r}
 # queen contiguity weights, row-standardised
 amb.lw <- ww_build_weights(df_model, style = "W")
 
@@ -122,7 +148,7 @@ rs_results <- bind_rows(rs_table(rs_queen, "Queen"), rs_table(rs_knn, "KNN")) %>
 print(rs_results, n = 20)
 ```
 
-STEP 4 SPATIAL LAG MODELS
+STEP 5 SPATIAL LAG MODELS
 ```{r}
 # spatial lag model and its residual autocorrelation
 model2 <- lagsarlm(eqn, data = df_model, listw = amb.lw, method = "eigen")
@@ -156,4 +182,3 @@ comparison
 AIC(model1, model2, model3)
 c(rho_queen = model2$rho, rho_knn = model3$rho)
 ```
-

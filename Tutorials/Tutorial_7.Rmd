@@ -28,6 +28,7 @@ suppressWarnings(suppressPackageStartupMessages({
   library(units)
   library(sp)
   library(spdep)
+  library(waywiser)   # ww_build_weights(): one-step spatial weights (alternative to poly2nb + nb2listw)
 }))
 ```
 
@@ -50,8 +51,35 @@ tm_shape(Plaques_Lon) +
   tm_dots(fill = "blue", size=0.1)
 ```
 
-STEP 3 JOIN DATA
+STEP 3 DATA PREPROCESSING
 ```{r}
+# plaques per km2 in each borough (a plain table, no geometry). Step 3 builds the version used for the maps.
+BP_check <- Boroughs %>%
+  mutate(n = lengths(st_contains(., Plaques_Lon))) %>%
+  clean_names() %>%
+  mutate(area_km2 = as.numeric(st_area(.)) / 1e6) %>%
+  mutate(dens = n / area_km2) %>%
+  st_drop_geometry() %>%
+  dplyr::select(name, n, dens)
+
+# any boroughs with no plaques? log(0) is -Inf, so zeros need care before transforming
+BP_check %>% dplyr::filter(n == 0)
+
+# histogram with a density curve: is the variable skewed?
+ggplot(BP_check, aes(x = dens)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 10) +
+  geom_density(colour = "red", linewidth = 1, adjust = 1)
+
+# Tukey's ladder of powers: the boxplot closest to symmetric suggests the transformation
+# (power 0 is shown as "log"; negative powers pull in a long right tail)
+car::symbox(~dens, BP_check, na.rm = TRUE, powers = seq(-3, 3, by = .5))
+
+# apply the chosen transformation and re-check the histogram
+# (+1 because log(0) is undefined for a borough with no plaques)
+ggplot(BP_check, aes(x = log(dens + 1))) +
+  geom_histogram(aes(y = after_stat(density)), bins = 10) +
+  geom_density(colour = "red", linewidth = 1, adjust = 1)
+
 BP_dens <- Boroughs %>%
   mutate(n = lengths(st_contains(., Plaques_Lon))) %>%
   clean_names() %>%
@@ -76,7 +104,7 @@ dens_map <- tm_shape(BP_dens) +
 dens_map
 ```
 
-STEP 4 UNDERSTANDING SPATIAL AUTOCORR
+STEP 4 UNDERSTANDING SPATIAL AUTOCORRELATION
 ```{r}
 centers <- BP_dens %>%
   st_centroid() %>%
@@ -89,6 +117,14 @@ plot(BP_dens$geometry, add=T)
 #   nb2mat(., style="W")
 Bp.lw <- nbs %>%
   nb2listw(., style = "C")
+
+# ALTERNATIVE: waywiser builds the same weights in one step.
+# For polygons it uses queen contiguity (spdep::poly2nb); for points use ww_make_point_neighbors(k = ).
+# Extra arguments go to nb2listw(): style = "W" (default), "C" (global), "B" (binary); zero.policy = TRUE for islands.
+Bp.lw_ww <- ww_build_weights(BP_dens, style = "C")
+# Check it matches the poly2nb + nb2listw route above (TRUE = identical weights)
+all.equal(Bp.lw$weights, Bp.lw_ww$weights)
+# To use it downstream, replace Bp.lw with Bp.lw_ww in moran.test(), globalG.test(), localmoran() and lag.listw()
 
 Moran_I_Global_Dens <- BP_dens %>%
   pull(dens) %>%
@@ -140,4 +176,3 @@ hotspot_map <- tm_shape(BP_dens) +
               fill.legend = tm_legend(title = "Local Moran's I cluster type"))
 hotspot_map
 ```
-

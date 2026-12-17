@@ -1,0 +1,203 @@
+---
+title: "Tutorial 6"
+output: html_document
+date: "2026-12-17"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+Point pattern analysis (Practical 6): blue plaques in one London borough (Harrow in the practical; Southwark here because Harrow has too few plaques in the 2026 data). KDE, quadrat test, Ripley's K and DBSCAN. Same data as Tutorial 7.
+
+STEP 1 LOAD PACKAGES
+```{r}
+suppressWarnings(suppressPackageStartupMessages({
+  library(here)
+  library(tidyverse)
+  library(janitor)
+  library(sf)
+  library(tmap)
+  library(stringr)
+  library(spatstat)   # ppp, owin, density, quadratcount, quadrat.test, Kest
+  library(sp)
+  library(dbscan)     # kNNdistplot() and dbscan()  (the practical uses fpc::dbscan, same idea)
+}))
+```
+
+STEP 2 LOAD DATA AND CLEAN
+```{r}
+Boroughs <- st_read(here("statistical-gis-boundaries-london","statistical-gis-boundaries-london","ESRI","London_Borough_Excluding_MHW.shp")) %>%
+  dplyr::filter(str_detect(GSS_CODE, "^E09")) %>%
+  st_transform(., 27700)
+
+Plaques <- read_csv(here("open-plaques-london-2026-11-15.csv")) %>%
+  dplyr::filter(!is.na(longitude), !is.na(latitude), colour == "blue") %>%
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326) %>%
+  st_transform(., 27700) %>%
+  distinct()                      # remove duplicate rows
+
+# keep only the plaques inside London (select by location)
+Plaques_Lon <- Plaques[Boroughs,]
+
+# study area: one borough (select by attribute), then clip the points to it
+# the practical uses Harrow, but it only has 5 blue plaques in this 2026 file - too few for the tests.
+# Check counts per borough and change study_borough to try another one.
+sort(lengths(st_contains(Boroughs, Plaques_Lon)) %>% setNames(Boroughs$NAME), decreasing = TRUE) %>% head(10)
+study_borough <- "Southwark"
+Study <- Boroughs %>%
+  dplyr::filter(NAME == study_borough)
+Plaques_Study <- Plaques_Lon[Study,]
+nrow(Plaques_Study)
+
+tmap_mode("plot")
+tm_shape(Study) +
+  tm_polygons(fill_alpha = 0.5) +
+tm_shape(Plaques_Study) +
+  tm_dots(fill = "blue", size = 0.1)
+```
+
+STEP 3 MAKE A POINT PATTERN OBJECT (ppp)
+```{r}
+# window = the study area boundary, ppp = the points + that window
+window <- as.owin(Study)
+plot(window)
+
+xy <- st_coordinates(Plaques_Study)          # column 1 = x (easting), column 2 = y (northing)
+# practical's version: as(., 'Spatial') then @coords[,1], @coords[,2]
+Plaques.ppp <- ppp(x = xy[,1],
+                   y = xy[,2],
+                   window = window)
+
+Plaques.ppp %>%
+  plot(., pch = 16, cex = 0.5, main = paste("Blue Plaques in", study_borough))
+```
+
+STEP 4 KERNEL DENSITY ESTIMATION
+```{r}
+# sigma = bandwidth in map units (metres in EPSG:27700). Small = spiky, large = smooth.
+Plaques.ppp %>%
+  density(., sigma = 500) %>%
+  plot(., main = "KDE, sigma = 500 m")
+
+Plaques.ppp %>%
+  density(., sigma = 1000) %>%
+  plot(., main = "KDE, sigma = 1000 m")
+```
+
+STEP 5 QUADRAT ANALYSIS
+```{r}
+# count the points in a 6 x 6 grid laid over the window
+Plaques.ppp %>%
+  plot(., pch = 16, cex = 0.5, main = paste("Blue Plaques in", study_borough))
+Plaques.ppp %>%
+  quadratcount(., nx = 6, ny = 6) %>%
+  plot(., add = TRUE, col = "red")
+
+# frequency table: how many quadrats contain 0, 1, 2... plaques
+Qcount <- Plaques.ppp %>%
+  quadratcount(., nx = 6, ny = 6) %>%
+  as.data.frame() %>%
+  dplyr::count(Var1 = Freq) %>%
+  dplyr::rename(Freqquadratcount = n)
+
+# lambda = mean plaques per quadrat; Poisson (CSR) gives the expected frequencies
+sums <- Qcount %>%
+  mutate(total = Var1 * Freqquadratcount) %>%
+  dplyr::summarise(across(everything(), sum)) %>%
+  dplyr::select(-Var1)
+
+lambda <- Qcount %>%
+  mutate(total = Var1 * Freqquadratcount) %>%
+  dplyr::summarise(across(everything(), sum)) %>%
+  mutate(lambda = total / Freqquadratcount) %>%
+  dplyr::select(lambda) %>%
+  pull(lambda)
+
+QCountTable <- Qcount %>%
+  mutate(Pr = ((lambda^Var1) * exp(-lambda)) / factorial(Var1)) %>%
+  mutate(Expected = round(Pr * sums$Freqquadratcount, 0))
+QCountTable
+
+# observed (red) vs expected under CSR (blue); x = plaques per quadrat
+plot(range(QCountTable$Var1), c(0, max(QCountTable$Freqquadratcount, QCountTable$Expected)), type = "n",
+     xlab = "Number of Blue Plaques per quadrat (Red=Observed, Blue=Expected)",
+     ylab = "Frequency of Occurrences")
+points(QCountTable$Var1, QCountTable$Freqquadratcount, col = "Red", type = "o", lwd = 3)
+points(QCountTable$Var1, QCountTable$Expected, col = "Blue", type = "o", lwd = 3)
+
+# chi-squared test: H0 = complete spatial randomness (CSR). p < 0.05 -> reject CSR
+teststats <- quadrat.test(Plaques.ppp, nx = 6, ny = 6)
+teststats
+plot(Plaques.ppp, pch = 16, cex = 0.5, main = paste("Blue Plaques in", study_borough))
+plot(teststats, add = TRUE, col = "red")
+```
+
+STEP 6 RIPLEY'S K
+```{r}
+# observed K (black) vs K expected under CSR (red dashed). Observed above red = clustering at that distance r (metres)
+K <- Plaques.ppp %>%
+  Kest(., correction = "border") %>%
+  plot(., main = paste("Ripley's K, blue plaques in", study_borough))
+
+# the same values as a data frame (for your own ggplot)
+Kval <- as.data.frame(Kest(Plaques.ppp, correction = "Ripley"))
+head(Kval)
+```
+
+STEP 7 DBSCAN
+```{r}
+# DBSCAN needs a plain data frame of x, y coordinates
+PlaquesPoints <- Plaques_Study %>%
+  st_coordinates() %>%
+  as.data.frame() %>%
+  dplyr::rename(x = X, y = Y)
+
+# choose eps from the knee of the k-nearest-neighbour distance plot (k = MinPts)
+PlaquesPoints %>%
+  dbscan::kNNdistplot(., k = 4)
+abline(h = 1000, lty = 2, col = "red")      # the practical's eps; move this to your own knee
+
+# run DBSCAN: eps = radius (m), minPts = minimum points to form a cluster. cluster 0 = noise
+db <- dbscan::dbscan(PlaquesPoints, eps = 1000, minPts = 10)
+# fpc version used in the practical:  db <- fpc::dbscan(PlaquesPoints, eps = 700, MinPts = 4)
+db
+
+PlaquesPoints <- PlaquesPoints %>%
+  mutate(dbcluster = db$cluster)
+
+# quick base plot: black = noise (cluster 0), colours = clusters
+# (the practical's fpc::dbscan has a plot() method for this; dbscan::dbscan does not)
+plot(Study$geometry, main = "DBSCAN Output")
+points(PlaquesPoints$x, PlaquesPoints$y, col = PlaquesPoints$dbcluster + 1, pch = 16)
+
+# points -> sf, then a convex hull around each cluster
+PlaquesPoints_sf <- st_as_sf(PlaquesPoints, coords = c("x", "y"), crs = 27700)
+
+chull_polygons <- PlaquesPoints_sf %>%
+  dplyr::filter(dbcluster > 0) %>%          # drop noise
+  group_by(dbcluster) %>%
+  summarise(geometry = st_combine(geometry)) %>%
+  mutate(geometry = st_convex_hull(geometry)) %>%
+  st_as_sf()
+
+cluster_map <- tm_shape(Study) +
+  tm_polygons(fill_alpha = 0.3) +
+tm_shape(chull_polygons) +
+  tm_polygons(fill = "red", fill_alpha = 0.4, col = "red") +
+tm_shape(PlaquesPoints_sf) +
+  tm_dots(fill = "dbcluster",
+          fill.scale = tm_scale_categorical(),
+          fill.legend = tm_legend(title = "DBSCAN cluster (0 = noise)",
+                                  position = tm_pos_out("right", "center")),
+          size = 0.4) +
+  tm_title(paste("FIGURE 1. DBSCAN clusters of Blue Plaques in", study_borough),
+           size = 1.1, fontface = "bold", fontfamily = "sans",
+           position = tm_pos_out("center", "top")) +
+  tm_compass(type = "arrow", size = 2, position = tm_pos_in("left", "top")) +
+  tm_scalebar(breaks = c(0, 2, 4), text.size = 0.7, position = tm_pos_in("right", "bottom")) +
+  tm_layout(frame = FALSE)
+cluster_map
+```
